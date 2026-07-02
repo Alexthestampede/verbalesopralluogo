@@ -2090,8 +2090,6 @@ document.addEventListener('DOMContentLoaded', () => {
       pdf.setFontSize(8);
       pdf.setFont('helvetica', 'normal');
       pdf.setTextColor(colors.textLight[0], colors.textLight[1], colors.textLight[2]);
-      const footerProject = pdf.splitTextToSize(state.progetto || 'Verbale di sopralluogo', contentWidth - 60)[0];
-      pdf.text(footerProject, margin, footerY);
       const pageText = `Pag. ${i} di ${pageCount}`;
       const pageTextWidth = pdf.getTextWidth(pageText);
       pdf.text(pageText, (pageWidth - pageTextWidth) / 2, footerY);
