@@ -398,7 +398,7 @@ input::placeholder{color:#a0aec0}
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js"></script>
 <script>
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
   console.log('🚀 DOM Ready - Inizializzo webapp');
   
   const STORAGE = 'verbale_sopralluogo_v2';
@@ -457,14 +457,25 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   
   // Funzione per controllare limiti storage
-  function checkStorageLimit() {
+  async function checkStorageLimit() {
     try {
+      // Preferenza: quota reale del browser (IndexedDB + localStorage)
+      if (navigator.storage && navigator.storage.estimate) {
+        const est = await navigator.storage.estimate();
+        const usage = est.usage || 0;
+        const quota = est.quota || 0;
+        if (quota > 0 && usage / quota > 0.9) {
+          alert(`⚠️ ATTENZIONE: archivio browser al ${Math.round((usage / quota) * 100)}% (${(usage / 1048576).toFixed(1)} MB di ${(quota / 1048576).toFixed(0)} MB disponibili)\n\nConsigli:\n- Esporta il PDF e inizia un nuovo verbale\n- Il tasto 🔄 Nuovo libera tutte le foto`);
+          return false;
+        }
+        return true;
+      }
+      // Fallback: stima dimensione localStorage
       const currentData = localStorage.getItem(STORAGE) || '{}';
-      const currentSizeMB = (currentData.length * 2) / (1024 * 1024); // Stima approssimativa
-      const limitMB = 5; // Limite conservativo
-      
-      if (currentSizeMB > limitMB * 0.9) { // Alert al 90%
-        alert(`⚠️ ATTENZIONE: Stai usando ${currentSizeMB.toFixed(1)} MB di ${limitMB} MB disponibili!\n\nConsigli:\n- Esporta il PDF e inizia un nuovo verbale\n- Riduci il numero di foto`);
+      const currentSizeMB = (currentData.length * 2) / (1024 * 1024);
+      const limitMB = 5;
+      if (currentSizeMB > limitMB * 0.9) {
+        alert(`⚠️ ATTENZIONE: Stai usando ${currentSizeMB.toFixed(1)} MB di ${limitMB} MB disponibili!\n\nConsigli:\n- Esporta il PDF e inizia un nuovo verbale`);
         return false;
       }
       return true;
@@ -473,7 +484,166 @@ document.addEventListener('DOMContentLoaded', () => {
       return true;
     }
   }
-  
+
+  // ========== ARCHIVIO IMMAGINI (IndexedDB) ==========
+  // Foto e firme vengono salvate in IndexedDB; in localStorage resta solo un riferimento.
+  // Se IndexedDB non è disponibile si torna al vecchio comportamento (immagini inline).
+  const IDB_NAME = 'verbale_sopralluogo_foto';
+  const IDB_VERSION = 1;
+  const IDB_STORE = 'immagini';
+  let idbPromise = null;
+  let useIDB = true;
+  let quotaAlertShown = false;
+  let hydrationPromise = null;
+  const persistedImages = new Map();   // ref -> ultimo dataUrl affidato all'archivio
+  const pendingImageWrites = new Map(); // ref -> dataUrl in attesa di scrittura
+
+  function openIDB() {
+    if (idbPromise) return idbPromise;
+    idbPromise = new Promise((resolve, reject) => {
+      if (!('indexedDB' in window)) { reject(new Error('IndexedDB non supportato')); return; }
+      let req;
+      try { req = indexedDB.open(IDB_NAME, IDB_VERSION); }
+      catch (err) { reject(err); return; }
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('Apertura IndexedDB fallita'));
+      req.onblocked = () => reject(new Error('IndexedDB bloccata'));
+    });
+    idbPromise.catch(() => { idbPromise = null; });
+    return idbPromise;
+  }
+
+  function txDone(tx) {
+    return new Promise((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Transazione fallita'));
+      tx.onabort = () => reject(tx.error || new Error('Transazione annullata'));
+    });
+  }
+
+  async function idbPut(key, value) {
+    const db = await openIDB();
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(value, key);
+    await txDone(tx);
+  }
+
+  async function idbGet(key) {
+    const db = await openIDB();
+    const tx = db.transaction(IDB_STORE, 'readonly');
+    const req = tx.objectStore(IDB_STORE).get(key);
+    const result = await new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    await txDone(tx).catch(() => {});
+    return result;
+  }
+
+  async function idbClearAll() {
+    const db = await openIDB();
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).clear();
+    await txDone(tx);
+  }
+
+  function newImageRef() {
+    const rnd = (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+    return 'img_' + rnd;
+  }
+
+  // Tutti gli slot immagine dello state (holder + chiavi immagine/riferimento)
+  function collectImageSlots() {
+    const slots = [];
+    (state.checklist || []).forEach(item => slots.push({ holder: item, imgKey: 'immagine', refKey: 'fotoRef' }));
+    (state.foto || []).forEach(item => slots.push({ holder: item, imgKey: 'immagine', refKey: 'fotoRef' }));
+    (state.firmeAggiuntive || []).forEach(item => slots.push({ holder: item, imgKey: 'firma', refKey: 'firmaRef' }));
+    slots.push({ holder: state, imgKey: 'firmaDL', refKey: 'firmaRef' });
+    return slots;
+  }
+
+  function trackImage(ref, dataUrl) {
+    if (persistedImages.get(ref) === dataUrl) return;
+    persistedImages.set(ref, dataUrl);
+    pendingImageWrites.set(ref, dataUrl);
+  }
+
+  // Ogni immagine presente in memoria deve avere un riferimento stabile (e viceversa)
+  function syncImageRefs() {
+    if (!useIDB) return;
+    collectImageSlots().forEach(slot => {
+      const img = slot.holder[slot.imgKey];
+      if (img) {
+        if (!slot.holder[slot.refKey]) slot.holder[slot.refKey] = newImageRef();
+        trackImage(slot.holder[slot.refKey], img);
+      } else if (slot.holder[slot.refKey]) {
+        delete slot.holder[slot.refKey];
+      }
+    });
+  }
+
+  function flushImageWrites() {
+    if (!useIDB || pendingImageWrites.size === 0) return Promise.resolve();
+    const batch = Array.from(pendingImageWrites.entries());
+    return Promise.all(batch.map(async ([ref, dataUrl]) => {
+      try {
+        await idbPut(ref, dataUrl);
+        if (pendingImageWrites.get(ref) === dataUrl) pendingImageWrites.delete(ref);
+      } catch (err) {
+        console.error('⚠️ Scrittura immagine su IndexedDB fallita, fallback localStorage:', err);
+        useIDB = false;
+        persistedImages.clear();
+        pendingImageWrites.clear();
+        try { localStorage.setItem(STORAGE, JSON.stringify(state)); }
+        catch (e) { console.error('Errore salvataggio fallback:', e); }
+      }
+    }));
+  }
+
+  function ensureHydrated() { return hydrationPromise || Promise.resolve(); }
+
+  // Migra le immagini inline (dati legacy) verso IndexedDB e carica quelle salvate come riferimento.
+  // Deve completarsi prima di render, signature pad ed export, che leggono le immagini da state.
+  async function migrateAndHydrate() {
+    try {
+      await openIDB();
+      useIDB = true;
+      const loads = [];
+      collectImageSlots().forEach(slot => {
+        const img = slot.holder[slot.imgKey];
+        const ref = slot.holder[slot.refKey];
+        if (img) {
+          if (!slot.holder[slot.refKey]) slot.holder[slot.refKey] = newImageRef();
+          trackImage(slot.holder[slot.refKey], img); // migrazione dati legacy
+        } else if (ref) {
+          loads.push(
+            idbGet(ref).then(stored => {
+              if (stored) {
+                slot.holder[slot.imgKey] = stored;
+                trackImage(ref, stored);
+              } else {
+                console.warn('⚠️ Immagine non trovata in archivio:', ref);
+                delete slot.holder[slot.refKey];
+              }
+            }).catch(err => console.warn('⚠️ Lettura immagine fallita:', ref, err))
+          );
+        }
+      });
+      await Promise.all(loads);
+      await flushImageWrites(); // rende subito durable la migrazione
+    } catch (err) {
+      useIDB = false;
+      console.warn('⚠️ IndexedDB non disponibile: archivio immagini inline (localStorage). Motivo:', err);
+    }
+    save(); // persiste lo state (senza payload immagine se IDB attivo)
+  }
+
   // ========== COMPRESSIONE IMMAGINI ==========
   const MAX_FOTO_CHECKLIST = 10;
   const MAX_FOTO_DOCUMENTAZIONE = 15;
@@ -599,9 +769,33 @@ document.addEventListener('DOMContentLoaded', () => {
   // Pulizia campi storici rimossi
   if ('rup' in state) { delete state.rup; }
   if ('firmaIMP' in state) { delete state.firmaIMP; }
-  save();
 
-  function save(){ localStorage.setItem(STORAGE, JSON.stringify(state)); }
+  // Migra le foto legacy verso IndexedDB e carica quelle salvate come riferimento.
+  // Deve completarsi prima di render, firme ed export che leggono le immagini.
+  hydrationPromise = migrateAndHydrate();
+  await hydrationPromise;
+
+  function save(){
+    try {
+      if (useIDB) {
+        syncImageRefs();
+        flushImageWrites(); // scrittura immagini asincrona differita
+        // In localStorage solo i testi + riferimenti (niente payload base64)
+        localStorage.setItem(STORAGE, JSON.stringify(state, (key, value) =>
+          (key === 'immagine' || key === 'firma' || key === 'firmaDL') ? undefined : value
+        ));
+      } else {
+        // Fallback: archivio inline come in origine
+        localStorage.setItem(STORAGE, JSON.stringify(state));
+      }
+    } catch(e) {
+      console.error('Salvataggio fallito:', e);
+      if (!quotaAlertShown) {
+        quotaAlertShown = true;
+        alert('⚠️ Memoria del browser quasi esaurita!\n\nConsigli:\n- Esporta il PDF\n- Il tasto 🔄 Nuovo inizia un verbale e libera tutte le foto');
+      }
+    }
+  }
   
   // Funzione per aggiornare tutte le visualizzazioni dopo il load
   function refreshAll(){
@@ -1285,7 +1479,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Crea copia dello state senza immagini
     const stateClean = JSON.parse(JSON.stringify(state));
     
-    // Rimuovi immagini dalla checklist
+    // Rimuovi immagini dalla checklist (e riferimenti interni all'archivio)
     if (stateClean.checklist) {
       stateClean.checklist.forEach(item => {
         if (item.immagine) {
@@ -1293,16 +1487,18 @@ document.addEventListener('DOMContentLoaded', () => {
           item.hasFoto = true;
           delete item.immagine;
         }
+        delete item.fotoRef;
       });
     }
     
-    // Rimuovi immagini dalla documentazione fotografica
+    // Rimuovi immagini dalla documentazione fotografica (e riferimenti interni)
     if (stateClean.foto) {
       stateClean.foto.forEach(foto => {
         if (foto.immagine) {
           foto.hasFoto = true;
           delete foto.immagine;
         }
+        delete foto.fotoRef;
       });
     }
     
@@ -1311,6 +1507,7 @@ document.addEventListener('DOMContentLoaded', () => {
       stateClean.hasFirmaDL = true;
       delete stateClean.firmaDL;
     }
+    delete stateClean.firmaRef;
     if (stateClean.firmeAggiuntive) {
       stateClean.firmeAggiuntive = stateClean.firmeAggiuntive.map(f => ({
         label: f.label || '',
@@ -1351,7 +1548,7 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         const data = JSON.parse(String(r.result));
         Object.assign(state, data);
-        localStorage.setItem(STORAGE, JSON.stringify(state));
+        save();
         location.reload();
       } catch {
         alert('File JSON non valido');
@@ -1366,7 +1563,11 @@ document.addEventListener('DOMContentLoaded', () => {
     console.log('🔄 Click Nuovo');
     if(confirm('Sei sicuro di voler creare un nuovo verbale? I dati attuali andranno persi.')) {
       localStorage.removeItem(STORAGE);
-      location.reload();
+      persistedImages.clear();
+      pendingImageWrites.clear();
+      idbClearAll()
+        .catch(err => console.warn('Pulizia archivio foto fallita:', err))
+        .finally(() => location.reload());
     }
   });
 
@@ -1512,14 +1713,16 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   
   // Stampa
-  $('btnPrint').addEventListener('click', (e) => {
+  $('btnPrint').addEventListener('click', async (e) => {
     e.preventDefault();
     console.log('🖨️ Click Stampa');
+    await ensureHydrated();
     window.print();
   });
   
   // Export PDF professionale - VERSIONE OTTIMIZZATA
   async function exportPDF() {
+    await ensureHydrated();
     if (!window.jspdf) {
       alert('Librerie PDF non disponibili. Usa "Stampa" come alternativa.');
       return;
@@ -2309,6 +2512,12 @@ document.addEventListener('DOMContentLoaded', () => {
     refreshAll();
   }, 300);
   
+  // Fluscia le scritture immagini pendenti quando la pagina va in background
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushImageWrites();
+  });
+  window.addEventListener('pagehide', () => flushImageWrites());
+
   console.log('✅ Tutte le funzioni window.handle esposte!');
 }); // Fine DOMContentLoaded
 </script>
